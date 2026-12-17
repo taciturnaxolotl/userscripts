@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Fast-forward merge for GitHub
 // @namespace    dunkirk.sh
-// @version      1.14
+// @version      1.15
 // @description  Adds fast-forward merging to GitHub's merge method dropdown and compare pages. Based on simnalamburt/ff-for-github.
 // @icon         https://github.githubassets.com/favicons/favicon.png
 // @author       Kieran Klukas, simnalamburt
@@ -39,6 +39,15 @@
 		"M4.855.708c.5-.896 1.79-.896 2.29 0l4.675 8.351a1.312 1.312 0 0 1-1.146 1.954H1.33A1.313 1.313 0 0 1 .183 9.058ZM7 7V3H5v4Zm-1 3a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z";
 	const NEW_TOKEN_URL =
 		"https://github.com/settings/personal-access-tokens/new";
+	const CHECK_CIRCLE_PATH =
+		"M8 16A8 8 0 1 1 8 0a8 8 0 0 1 0 16Zm3.78-9.72a.751.751 0 0 0-.018-1.042.751.751 0 0 0-1.042-.018L6.75 9.19 5.28 7.72a.751.751 0 0 0-1.042.018.751.751 0 0 0-.018 1.042l2 2a.75.75 0 0 0 1.06 0Z";
+	const MERGE_PATH =
+		"M5.45 5.154A4.25 4.25 0 0 0 9.25 7.5h1.378a2.251 2.251 0 1 1 0 1.5H9.25A5.734 5.734 0 0 1 5 7.123v3.505a2.25 2.25 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.95-.218ZM4.25 13.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.5-4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5ZM5 3.25a.75.75 0 1 0 0 .005V3.25Z";
+	const X_CIRCLE_PATH =
+		"M2.343 13.657A8 8 0 1 1 13.657 2.343 8 8 0 0 1 2.343 13.657ZM6.03 4.97a.751.751 0 0 0-1.042.018.751.751 0 0 0-.018 1.042L6.94 8 4.97 9.97a.749.749 0 0 0 .326 1.275.749.749 0 0 0 .734-.215L8 9.06l1.97 1.97a.749.749 0 0 0 1.275-.326.749.749 0 0 0-.215-.734L9.06 8l1.97-1.97a.749.749 0 0 0-.326-1.275.749.749 0 0 0-.734.215L8 6.94Z";
+	const DOT_PATH =
+		"M4 8a4 4 0 1 1 8 0 4 4 0 0 1-8 0Zm4-2.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z";
+	const SPINNER_PATH = "M8 0a8 8 0 1 1-8 8h2a6 6 0 1 0 6-6Z";
 
 	function setToken(token) {
 		if (token) GM_setValue(TOKEN_KEY, token);
@@ -48,15 +57,15 @@
 		schedule();
 	}
 
-	let prcClasses = null;
-	function prc(name) {
-		if (!prcClasses) {
-			prcClasses = new Set();
+	let cssClasses = null;
+	function findClass(test) {
+		if (!cssClasses) {
+			cssClasses = new Set();
 			const walk = (rules) => {
 				for (const rule of rules) {
 					if (rule.cssRules) walk(rule.cssRules);
-					for (const m of rule.selectorText?.matchAll(/\.(prc-[\w-]+)/g) ?? [])
-						prcClasses.add(m[1]);
+					for (const m of rule.selectorText?.matchAll(/\.([\w-]+)/g) ?? [])
+						cssClasses.add(m[1]);
 				}
 			};
 			for (const sheet of document.styleSheets) {
@@ -65,12 +74,17 @@
 				} catch {}
 			}
 		}
-		const prefix = `prc-${name}-`;
-		for (const cls of prcClasses)
-			if (cls.startsWith(prefix) && cls.length - prefix.length === 5)
-				return cls;
+		for (const cls of cssClasses) if (test(cls)) return cls;
 		return null;
 	}
+	function prc(name) {
+		const prefix = `prc-${name}-`;
+		return findClass(
+			(cls) => cls.startsWith(prefix) && cls.length === prefix.length + 5,
+		);
+	}
+	const moduleClass = (name) =>
+		findClass((cls) => cls.startsWith(`${name}__`));
 
 	function promptForToken() {
 		const need = [
@@ -433,14 +447,23 @@
 
 		const stack = await findStackBelow(owner, repo, pr);
 		const bases = stack.map((p) => p.base.ref).reverse();
-		const cmps = await Promise.all(
-			bases.map((base) =>
-				api(
-					"GET",
-					`/repos/${enc(owner)}/${enc(repo)}/compare/${enc(base)}...${pr.head.sha}`,
+		const [cmps, stats] = await Promise.all([
+			Promise.all(
+				bases.map((base) =>
+					api(
+						"GET",
+						`/repos/${enc(owner)}/${enc(repo)}/compare/${enc(base)}...${pr.head.sha}`,
+					),
 				),
 			),
-		);
+			stack.length > 1
+				? fetchPullStats(
+						owner,
+						repo,
+						stack.map((p) => p.number),
+					).catch(() => null)
+				: null,
+		]);
 		const blocking = cmps.findIndex((cmp) => cmp.status !== "ahead");
 		const cmp = cmps[blocking === -1 ? 0 : blocking];
 		return {
@@ -451,11 +474,40 @@
 			base: bases[0],
 			blockingBase: bases[blocking === -1 ? 0 : blocking],
 			bases,
-			stackSize: stack.length,
-			pulls: stack.map((p) => p.number).reverse(),
+			entries: stack
+				.map((p) => ({
+					number: p.number,
+					title: p.title,
+					head: p.head.ref,
+					stats: stats?.[p.number] ?? null,
+				}))
+				.reverse(),
 			head: pr.head.ref,
 			headSha: pr.head.sha,
 		};
+	}
+
+	async function fetchPullStats(owner, repo, numbers) {
+		const fields = numbers
+			.map(
+				(n) =>
+					`p${n}: pullRequest(number: ${n}) { additions deletions commits { totalCount } }`,
+			)
+			.join(" ");
+		const res = await api("POST", "/graphql", {
+			query: `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields} } }`,
+			variables: { owner, repo },
+		});
+		return Object.fromEntries(
+			Object.entries(res?.data?.repository ?? {}).map(([key, p]) => [
+				key.slice(1),
+				p && {
+					additions: p.additions,
+					deletions: p.deletions,
+					commits: p.commits.totalCount,
+				},
+			]),
+		);
 	}
 
 	async function findStackBelow(owner, repo, pr) {
@@ -620,6 +672,8 @@
 					merging: false,
 					mergeError: null,
 					mergedSha: null,
+					plan: null,
+					step: -1,
 					chosen:
 						route.kind === "pull" && GM_getValue(methodKey(route), "") === "ff",
 				}
@@ -688,9 +742,13 @@
 
 		current.merging = true;
 		current.mergeError = null;
+		current.plan = result;
 		schedule();
 		try {
-			for (const base of result.bases ?? [result.base]) {
+			const bases = result.bases ?? [result.base];
+			for (const [i, base] of bases.entries()) {
+				current.step = i;
+				schedule();
 				await fastForward(
 					current.route.owner,
 					current.route.repo,
@@ -698,6 +756,7 @@
 					result.headSha,
 				);
 			}
+			current.step = bases.length;
 			current.mergedSha = result.headSha;
 		} catch (err) {
 			current.mergeError = err.message;
@@ -756,6 +815,9 @@
       text-decoration: underline;
       text-underline-offset: 0.2rem;
     }
+    @keyframes ghff-spin { to { transform: rotate(360deg); } }
+    [data-ghff] .ghff-spin { animation: ghff-spin 1s linear infinite; }
+    [data-ghff] .ghff-stack-header { padding: var(--base-size-16) var(--base-size-16) 0; }
   `;
 	(document.head || document.documentElement).append(style);
 
@@ -797,11 +859,21 @@
 		if (el.ghffKey === key) return;
 		el.ghffKey = key;
 		el.replaceChildren(
-			...text.map((part) =>
-				typeof part === "string" ? part : commitLink(part.sha),
+			...text.flatMap((part) =>
+				typeof part === "string"
+					? part
+					: part.sha
+						? commitLink(part.sha)
+						: diffstat(part),
 			),
 		);
 	};
+
+	const diffstat = ({ additions, deletions }) => [
+		h("span", { class: "fgColor-success" }, `+${additions.toLocaleString()}`),
+		" ",
+		h("span", { class: "fgColor-danger" }, `\u2212${deletions.toLocaleString()}`),
+	];
 
 	function commitLink(sha) {
 		const { owner, repo } = page.route;
@@ -850,12 +922,28 @@
 	function chooseFastForward(chosen) {
 		if (!page || page.chosen === chosen) return;
 		page.chosen = chosen;
-		page.confirming = false;
-		page.mergeError = null;
 		if (chosen) GM_setValue(methodKey(page.route), "ff");
 		else GM_deleteValue(methodKey(page.route));
+		setConfirming(false);
+	}
+
+	function setConfirming(confirming) {
+		if (!page) return;
+		page.confirming = confirming;
+		page.mergeError = null;
+		page.plan = null;
+		page.step = -1;
 		schedule();
 	}
+
+	const mergePhase = () =>
+		page.mergedSha
+			? "merged"
+			: page.merging
+				? "merging"
+				: page.mergeError
+					? "failed"
+					: "ready";
 
 	function closeMethodMenu() {
 		const toggle = mergeControls(document)?.toggle;
@@ -896,12 +984,12 @@
 		if (result.kind === "error")
 			return result.quiet ? null : { desc: result.message, disabled: true };
 		if (result.kind !== "ready") return null;
-		const stacked = result.stackSize > 1;
+		const stacked = result.entries.length > 1;
 		if (result.status === "ahead") {
 			const commits =
 				result.aheadBy === 1 ? "The 1 commit" : `The ${result.aheadBy} commits`;
 			const from = stacked
-				? `these ${result.stackSize} branches`
+				? `these ${result.entries.length} branches`
 				: "this branch";
 			return {
 				desc: `${commits} from ${from} will be added to the base branch unchanged.`,
@@ -1064,10 +1152,7 @@
 			extraClass: "flex-1",
 			keepCount: true,
 			onClick: () => {
-				if (!page) return;
-				page.confirming = true;
-				page.mergeError = null;
-				schedule();
+				setConfirming(true);
 				setTimeout(() => ui.panel?.confirm.focus(), 150);
 			},
 		});
@@ -1085,19 +1170,11 @@
 		const cancel = cloneButton(nativeButton, {
 			variant: "default",
 			extraClass: "flex-self-stretch flex-shrink-0",
-			onClick: () => {
-				if (!page) return;
-				page.confirming = false;
-				page.mergeError = null;
-				schedule();
-			},
+			onClick: () => setConfirming(false),
 		});
-		const root = h(
+		const box = h(
 			"div",
-			{
-				class: "bgColor-muted borderColor-muted tmp-p-3 rounded-2",
-				"data-ghff": "confirm",
-			},
+			{ class: "bgColor-muted borderColor-muted tmp-p-3 rounded-2" },
 			h("div", {}, [
 				text,
 				h(
@@ -1110,7 +1187,188 @@
 				),
 			]),
 		);
-		return { root, text, confirm, cancel };
+		const root = h("div", { "data-ghff": "confirm" }, box);
+		return { root, box, text, confirm, cancel, stack: null };
+	}
+
+	const STATUS = {
+		ready: {
+			variant: "success",
+			text: "Ready",
+			line: "lineSuccess",
+			icon: ["color-fg-success", CHECK_CIRCLE_PATH],
+		},
+		queued: {
+			variant: "secondary",
+			text: "Queued",
+			line: null,
+			icon: ["color-fg-muted", DOT_PATH],
+		},
+		merging: {
+			variant: "accent",
+			text: "Merging",
+			line: null,
+			icon: ["ghff-spin color-fg-accent", SPINNER_PATH],
+		},
+		merged: {
+			variant: "done",
+			text: "Merged",
+			line: "lineDone",
+			icon: ["color-fg-done", MERGE_PATH],
+		},
+		failed: {
+			variant: "danger",
+			text: "Failed",
+			line: "lineDanger",
+			icon: ["color-fg-danger", X_CIRCLE_PATH],
+		},
+	};
+
+	const ROW_PARTS = {
+		link: "a",
+		label: "[data-component='ActionList.Item.Label']",
+		desc: "[data-component='ActionList.Description'] span",
+		icon: "[data-component='ActionList.LeadingVisual']",
+		badge: "[data-component='Label']",
+	};
+
+	function buildStack(plan) {
+		const nav = [
+			...document.querySelectorAll(
+				`${MERGEBOX} section[aria-label='Stacked pull requests'] nav`,
+			),
+		].find((el) => !el.closest("[data-ghff]"));
+		const list = nav?.cloneNode(true);
+		const item = list?.querySelector("li[data-component='ActionList.Item']");
+		const base = list?.querySelector("li[class*='branchItem']");
+		if (!item || !base) return null;
+		if (Object.values(ROW_PARTS).some((sel) => !item.querySelector(sel)))
+			return null;
+
+		for (const el of list.querySelectorAll(
+			"[id], [aria-labelledby], [aria-describedby]",
+		))
+			for (const attr of ["id", "aria-labelledby", "aria-describedby"])
+				el.removeAttribute(attr);
+		item.classList.remove(
+			...[...item.classList].filter((cls) => /^line[A-Z]/.test(cls)),
+		);
+		item.parentElement.replaceChildren(base);
+		setText(base.querySelector("[data-component='BranchName']"), plan.base);
+
+		const heading = h("h3", {
+			class:
+				document.querySelector(
+					`${MERGEBOX} h3[class*='MergeBoxSectionHeading']`,
+				)?.className || "h4",
+		});
+		const summary = h("p", { class: "fgColor-muted mb-0" });
+		return {
+			root: h("div", { class: "border-bottom color-border-subtle" }, [
+				h("div", { class: "ghff-stack-header" }, [heading, summary]),
+				list,
+			]),
+			heading,
+			summary,
+			base,
+			template: item,
+			rows: new Map(),
+			lines: Object.fromEntries(
+				Object.entries(STATUS).map(([k, s]) => [
+					k,
+					s.line && moduleClass(s.line),
+				]),
+			),
+		};
+	}
+
+	function stackRow(stack, entry) {
+		let row = stack.rows.get(entry.number);
+		if (row) return row;
+		const li = stack.template.cloneNode(true);
+		row = Object.fromEntries(
+			Object.entries(ROW_PARTS).map(([k, sel]) => [k, li.querySelector(sel)]),
+		);
+		const { owner, repo, number } = page.route;
+		const current = entry.number === Number(number);
+		row.link.setAttribute("href", `/${owner}/${repo}/pull/${entry.number}`);
+		row.link.setAttribute("aria-current", String(current));
+		setAttr(li, "data-active", current && "true");
+		row.label.replaceChildren(h("span", {}, entry.title));
+		Object.assign(row, { li, className: li.className, status: null });
+		stack.rows.set(entry.number, row);
+		return row;
+	}
+
+	function reconcileStack(panel, plan, phase) {
+		const entries = plan.entries ?? [];
+		if (entries.length < 2) {
+			panel.stack?.root.remove();
+			panel.stack = null;
+		} else panel.stack ??= buildStack(plan);
+		const { stack, box } = panel;
+		box.classList.toggle("rounded-2", !stack);
+		box.classList.toggle("rounded-bottom-2", !!stack);
+		if (!stack) return;
+		if (stack.root.nextSibling !== box) box.before(stack.root);
+
+		const { step } = page;
+		const progress = `${Math.max(step, 0)} of ${entries.length}`;
+		setText(
+			stack.heading,
+			{
+				ready: `Fast-forward ${entries.length} pull requests into ${plan.base}`,
+				merging: `Fast-forwarding stack\u2026 ${progress}`,
+				failed: `Stopped after ${progress}`,
+				merged: "Stack fast-forwarded",
+			}[phase],
+		);
+
+		const stats = entries.map((e) => e.stats);
+		const total = stats.every(Boolean) && {
+			additions: stats.reduce((n, s) => n + s.additions, 0),
+			deletions: stats.reduce((n, s) => n + s.deletions, 0),
+		};
+		setText(stack.summary, [
+			plural(plan.aheadBy, "commit"),
+			...(total ? [" \u00b7 ", total] : []),
+		]);
+
+		const rows = entries.map((entry, index) => {
+			const row = stackRow(stack, entry);
+			const status =
+				index < step
+					? "merged"
+					: step < 0
+						? "ready"
+						: index > step
+							? "queued"
+							: phase === "merging"
+								? "merging"
+								: "failed";
+			if (row.status !== status) {
+				const s = STATUS[status];
+				row.status = status;
+				setAttr(
+					row.li,
+					"class",
+					[row.className, stack.lines[status]].filter(Boolean).join(" "),
+				);
+				row.icon.replaceChildren(octicon(...s.icon));
+				setText(row.badge, s.text);
+				setAttr(row.badge, "data-variant", s.variant);
+			}
+			const s = entry.stats;
+			setText(row.desc, [
+				`#${entry.number} \u00b7 ${entry.head}`,
+				...(s ? [` \u00b7 ${plural(s.commits, "commit")} \u00b7 `, s] : []),
+			]);
+			return row.li;
+		});
+		const wanted = [...rows.reverse(), stack.base];
+		const group = stack.base.parentElement;
+		if (wanted.some((el, i) => group.children[i] !== el))
+			group.replaceChildren(...wanted);
 	}
 
 	const accessibleName = (el) =>
@@ -1161,8 +1419,11 @@
 
 		const { button: nativeButton } = mergeControls(container) ?? {};
 		const nativeItem = nativeButton?.parentElement;
+		const plan = page.plan ?? page.result;
+		const phase = mergePhase();
 		const active = !!nativeButton && ffActive();
-		const showPanel = active && page.confirming;
+		const keepPanel = !!ui.panel && (phase === "merging" || phase === "merged");
+		const showPanel = page.confirming && (active || keepPanel);
 
 		const blocked =
 			!!nativeButton &&
@@ -1177,7 +1438,7 @@
 			),
 		);
 		const bypassing = !!bypassBox?.checked && !blocked;
-		const stacked = page.result?.stackSize > 1;
+		const stacked = plan?.entries?.length > 1;
 
 		if (active && !showPanel) {
 			if (!ui.mainItem || !ui.mainItem.root.isConnected) {
@@ -1214,38 +1475,33 @@
 		}
 
 		if (showPanel) {
-			if (!ui.panel || !ui.panel.root.isConnected) {
-				ui.panel?.root.remove();
-				ui.panel = buildPanel(nativeButton);
-			}
+			if (!ui.panel) ui.panel = buildPanel(nativeButton);
 			const panel = ui.panel;
 			if (panel.root.parentNode !== container || panel.root.nextSibling)
 				container.append(panel.root);
 			for (const child of container.children)
 				hideNative(child, child !== panel.root);
 
-			const { result, merging, mergeError, mergedSha } = page;
-			const prs = result?.pulls?.length > 1 ? result.pulls : null;
-			const target = prs
-				? [`${prs.length} pull requests`]
-				: [result?.base ?? "the base branch"];
-			let text;
-			if (mergedSha)
-				text = ["Fast-forwarded ", ...target, " to ", { sha: mergedSha }];
-			else if (mergeError) text = mergeError;
-			else if (merging)
-				text = ["Fast-forwarding ", ...target, " to ", { sha: result.headSha }];
-			else
-				text = ["This will fast-forward ", ...target, " to ", { sha: result.headSha }];
-			setText(panel.text, text);
-			panel.text.classList.toggle("fgColor-danger", !!mergeError && !mergedSha);
-			panel.text.classList.toggle("fgColor-muted", !mergeError || !!mergedSha);
+			reconcileStack(panel, plan, phase);
+			const to = (verb, sha) => [`${verb} ${plan.base} to `, { sha }];
+			setText(
+				panel.text,
+				{
+					ready: to("This will fast-forward", plan.headSha),
+					merging: to("Fast-forwarding", plan.headSha),
+					failed: page.mergeError,
+					merged: to("Fast-forwarded", page.mergedSha),
+				}[phase],
+			);
+			panel.text.classList.toggle("fgColor-danger", phase === "failed");
+			panel.text.classList.toggle("fgColor-muted", phase !== "failed");
 
-			setHidden(panel.confirm.parentElement, !!mergedSha);
+			const merging = phase === "merging";
+			setHidden(panel.confirm.parentElement, phase === "merged");
 			setButtonState(panel.confirm, {
 				text: merging
 					? "Fast-forwarding"
-					: mergeError
+					: phase === "failed"
 						? "Try again"
 						: bypassing
 							? `Confirm bypass rules and fast-forward${stacked ? " stack" : ""}`
