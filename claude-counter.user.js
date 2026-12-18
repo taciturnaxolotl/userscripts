@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Counter
 // @namespace    dunkirk.sh
-// @version      2.1.5-userscript
+// @version      2.1.6-userscript
 // @description  Shows token count, cache timer, and usage bars on claude.ai. Merged build: hey-naf v2.0.2 fixes ported onto the Rohx24 userscript port.
 // @icon         https://claude.ai/favicon.ico
 // @author       Kieran Klukas, she-llac, hey-naf, Rohx24
@@ -167,7 +167,7 @@
 
 	CC.DOM = Object.freeze({
 		CHAT_MENU_TRIGGER: '[data-testid="chat-menu-trigger"]',
-		CHAT_HEADER_ANCHOR: '[data-testid="chat-title-split"], [data-testid="chat-title-button"], [data-testid="chat-menu-trigger"], [data-testid="conversation-title"]',
+		CHAT_HEADER_ANCHOR: '[data-testid="chat-title-menu"], [data-testid="chat-title-split"], [data-testid="chat-title-button"], [data-testid="chat-menu-trigger"], [data-testid="conversation-title"]',
 		MODEL_SELECTOR_DROPDOWN: '[data-testid="model-selector-dropdown"]',
 		// Only the real chat composer. Generic contenteditable/textarea matches
 		// leak the usage bar onto settings, project, and artifact pages.
@@ -207,17 +207,6 @@
 		CONTEXT_LIMIT_TOKENS: 200000
 	});
 
-	CC.COLORS = Object.freeze({
-		PROGRESS_FILL_DARK: '#2c84db',
-		PROGRESS_FILL_LIGHT: '#5aa6ff',
-		PROGRESS_OUTLINE_DARK: '#787877',
-		PROGRESS_OUTLINE_LIGHT: '#bfbfbf',
-		PROGRESS_MARKER_DARK: '#ffffff',
-		PROGRESS_MARKER_LIGHT: '#111111',
-		RED_WARNING: '#ce2029',
-		BOLD_LIGHT: '#141413',
-		BOLD_DARK: '#faf9f5'
-	});
 })();
 
 
@@ -526,9 +515,53 @@
 		});
 	}
 
+	const METER_HINT = 'The bar shows your usage.\nThe line marks where you are in the window.';
+	const LENGTH_HINT_BASE = "Approximate tokens (excludes system prompt).\nUses a generic tokenizer, may differ from Claude's count.";
+	const LENGTH_HINT = `${LENGTH_HINT_BASE}\nBecomes invalid after context compaction.\nBar scale: 200k tokens (Claude's maximum context length, will compact before then).`;
+	const LENGTH_HINT_FULL = `${LENGTH_HINT_BASE}\nThis count is invalid after compaction.`;
+	const clampPct = (n) => Math.max(0, Math.min(100, n));
+	const el = (tag, className = '', textContent = '') => Object.assign(document.createElement(tag), { className, textContent });
+
+	function makeMeter(label, hours) {
+		const meter = {
+			label,
+			windowMs: hours * 60 * 60 * 1000,
+			pct: 0,
+			resetMs: null,
+			group: el('div', 'cc-usageGroup'),
+			text: el('span', 'cc-usageText cc-muted'),
+			bar: el('div', 'cc-bar cc-bar--usage'),
+			fill: el('div', 'cc-bar__fill'),
+			marker: el('div', 'cc-bar__marker')
+		};
+		meter.bar.append(meter.fill, meter.marker);
+		renderMeter(meter);
+		return meter;
+	}
+
+	// Unknown or expired windows render as an empty 0% bar
+	function setMeter(meter, win) {
+		const known = typeof win?.utilization === 'number';
+		const width = known ? clampPct(win.utilization) : 0;
+		meter.pct = known ? Math.round(win.utilization * 10) / 10 : 0;
+		meter.resetMs = known && win.resets_at ? Date.parse(win.resets_at) : null;
+		meter.fill.style.width = `${width}%`;
+		meter.fill.classList.toggle('cc-warn', width >= 90);
+		renderMeter(meter);
+	}
+
+	function renderMeter(meter) {
+		const { label, pct, resetMs, windowMs, text, marker } = meter;
+		text.textContent = resetMs
+			? `${label}: ${pct}% \u00b7 resets in ${formatResetCountdown(resetMs)}`
+			: `${label}: ${pct}%`;
+		marker.classList.toggle('cc-hidden', !resetMs);
+		if (resetMs) marker.style.left = `${clampPct(100 - ((resetMs - Date.now()) / windowMs) * 100)}%`;
+	}
+
 	function makeTooltip(text) {
 		const tip = document.createElement('div');
-		tip.className = 'bg-bg-500 text-text-000 cc-tooltip';
+		tip.className = 'cc-tooltip';
 		// Inline the hidden state so a rebuilt <head> (404 page, hard route
 		// swaps) can't strand the tooltip as visible text at the top-left.
 		tip.style.position = 'fixed';
@@ -544,28 +577,15 @@
 			this.onUsageRefresh = onUsageRefresh || null;
 
 			this.headerContainer = null;
-			this.headerDisplay = null;
 			this.lengthGroup = null;
 			this.lengthDisplay = null;
 			this.cachedDisplay = null;
-			this.lengthBar = null;
 			this.lengthTooltip = null;
 			this.lastCachedUntilMs = null;
 			this.pendingCache = false;
 
 			this.usageLine = null;
-			this.sessionUsageSpan = null;
-			this.weeklyUsageSpan = null;
-			this.sessionBar = null;
-			this.sessionBarFill = null;
-			this.weeklyBar = null;
-			this.weeklyBarFill = null;
-			this.sessionResetMs = null;
-			this.weeklyResetMs = null;
-			this.sessionMarker = null;
-			this.weeklyMarker = null;
-			this.sessionWindowStartMs = null;
-			this.weeklyWindowStartMs = null;
+			this.meters = null;
 			this.refreshingUsage = false;
 
 			this.sessionTooltip = null;
@@ -575,64 +595,25 @@
 			this.domObserver = null;
 		}
 
-		getProgressChrome() {
-			const root = document.documentElement;
-			const modeDark = root.dataset?.mode === 'dark';
-			const modeLight = root.dataset?.mode === 'light';
-			const isDark = modeDark && !modeLight;
-
-			return {
-				strokeColor: isDark ? CC.COLORS.PROGRESS_OUTLINE_DARK : CC.COLORS.PROGRESS_OUTLINE_LIGHT,
-				fillColor: isDark ? CC.COLORS.PROGRESS_FILL_DARK : CC.COLORS.PROGRESS_FILL_LIGHT,
-				markerColor: isDark ? CC.COLORS.PROGRESS_MARKER_DARK : CC.COLORS.PROGRESS_MARKER_LIGHT,
-				boldColor: isDark ? CC.COLORS.BOLD_DARK : CC.COLORS.BOLD_LIGHT
-			};
-		}
-
-		refreshProgressChrome() {
-			const { strokeColor, fillColor, markerColor } = this.getProgressChrome();
-
-			const applyBarChrome = (bar, { fillWarn } = {}) => {
-				if (!bar) return;
-				bar.style.setProperty('--cc-stroke', strokeColor);
-				bar.style.setProperty('--cc-fill', fillColor);
-				bar.style.setProperty('--cc-fill-warn', fillWarn ?? fillColor);
-				bar.style.setProperty('--cc-marker', markerColor);
-			};
-
-			applyBarChrome(this.lengthBar, { fillWarn: fillColor });
-			applyBarChrome(this.sessionBar, { fillWarn: CC.COLORS.RED_WARNING });
-			applyBarChrome(this.weeklyBar, { fillWarn: CC.COLORS.RED_WARNING });
-		}
-
 		initialize() {
 			// Header container (tokens + cache timer)
-			this.headerContainer = document.createElement('div');
-			this.headerContainer.className = 'text-text-500 text-xs !px-1 cc-header';
+			this.headerContainer = el('div', 'cc-header cc-hidden');
+			this.lengthGroup = el('span', 'cc-headerItem');
+			this.lengthDisplay = el('span', 'cc-muted');
+			this.lengthBar = el('div', 'cc-bar cc-bar--mini');
+			this.lengthFill = el('div', 'cc-bar__fill');
+			this.cachedDisplay = el('span');
+			this.cacheTimeSpan = null;
 
-			this.headerDisplay = document.createElement('span');
-			this.headerDisplay.className = 'cc-headerItem';
-
-			this.lengthGroup = document.createElement('span');
-			this.lengthDisplay = document.createElement('span');
-			this.cachedDisplay = document.createElement('span');
-			this.cacheTimeSpan = null; // reference to inner time span
-
-			this.lengthGroup.appendChild(this.lengthDisplay);
-			this.headerDisplay.appendChild(this.lengthGroup);
+			this.lengthBar.append(this.lengthFill);
+			this.lengthGroup.append(this.lengthDisplay, this.lengthBar);
+			this.headerContainer.append(this.lengthGroup, this.cachedDisplay);
 
 			// Usage line (session + weekly)
 			this._initUsageLine();
 
 			this._setupTooltips();
 			this._observeDom();
-			this._observeTheme();
-		}
-
-		_observeTheme() {
-			// Watch for theme changes (data-mode attribute on <html>)
-			const observer = new MutationObserver(() => this.refreshProgressChrome());
-			observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mode'] });
 		}
 
 		_observeDom() {
@@ -665,52 +646,17 @@
 		}
 
 		_initUsageLine() {
-			this.usageLine = document.createElement('div');
-			this.usageLine.className =
-				'text-text-400 text-[11px] cc-usageRow flex flex-row items-center gap-3 w-full';
+			this.usageLine = el('div', 'cc-usageRow');
 
-			this.sessionUsageSpan = document.createElement('span');
-			this.sessionUsageSpan.className = 'cc-usageText';
-			this.sessionUsageSpan.textContent = 'Session: 0%';
-
-			this.sessionBar = document.createElement('div');
-			this.sessionBar.className = 'cc-bar cc-bar--usage';
-			this.sessionBarFill = document.createElement('div');
-			this.sessionBarFill.className = 'cc-bar__fill';
-			this.sessionMarker = document.createElement('div');
-			this.sessionMarker.className = 'cc-bar__marker cc-hidden';
-			this.sessionMarker.style.left = '0%';
-			this.sessionBar.appendChild(this.sessionBarFill);
-			this.sessionBar.appendChild(this.sessionMarker);
-
-			this.weeklyUsageSpan = document.createElement('span');
-			this.weeklyUsageSpan.className = 'cc-usageText';
-			this.weeklyUsageSpan.textContent = 'Weekly: 0%';
-
-			this.weeklyBar = document.createElement('div');
-			this.weeklyBar.className = 'cc-bar cc-bar--usage';
-			this.weeklyBarFill = document.createElement('div');
-			this.weeklyBarFill.className = 'cc-bar__fill';
-			this.weeklyMarker = document.createElement('div');
-			this.weeklyMarker.className = 'cc-bar__marker cc-hidden';
-			this.weeklyMarker.style.left = '0%';
-			this.weeklyBar.appendChild(this.weeklyBarFill);
-			this.weeklyBar.appendChild(this.weeklyMarker);
-
-			this.sessionGroup = document.createElement('div');
-			this.sessionGroup.className = 'cc-usageGroup';
-			this.sessionGroup.appendChild(this.sessionUsageSpan);
-			this.sessionGroup.appendChild(this.sessionBar);
-
-			this.weeklyGroup = document.createElement('div');
-			this.weeklyGroup.className = 'cc-usageGroup cc-usageGroup--weekly';
-			this.weeklyGroup.appendChild(this.weeklyBar);
-			this.weeklyGroup.appendChild(this.weeklyUsageSpan);
-
-			this.usageLine.appendChild(this.sessionGroup);
-			this.usageLine.appendChild(this.weeklyGroup);
-
-			this.refreshProgressChrome();
+			this.meters = {
+				five_hour: makeMeter('Session', 5),
+				seven_day: makeMeter('Weekly', 24 * 7)
+			};
+			const { five_hour: session, seven_day: weekly } = this.meters;
+			session.group.append(session.text, session.bar);
+			weekly.group.classList.add('cc-usageGroup--weekly');
+			weekly.group.append(weekly.bar, weekly.text);
+			this.usageLine.append(session.group, weekly.group);
 
 			this.usageLine.addEventListener('click', async () => {
 				if (!this.onUsageRefresh || this.refreshingUsage) return;
@@ -726,9 +672,7 @@
 		}
 
 		_setupTooltips() {
-			this.lengthTooltip = makeTooltip(
-				"Approximate tokens (excludes system prompt).\nUses a generic tokenizer, may differ from Claude's count.\nBecomes invalid after context compaction.\nBar scale: 200k tokens (Claude's maximum context length, will compact before then)."
-			);
+			this.lengthTooltip = makeTooltip(LENGTH_HINT);
 			setupTooltip(
 				this.lengthGroup,
 				this.lengthTooltip,
@@ -741,18 +685,16 @@
 				{ topOffset: 8 }
 			);
 
-			this.sessionTooltip = makeTooltip(
-				"5-hour session window.\nThe bar shows your usage.\nThe line marks where you are in the window."
-			);
+			this.sessionTooltip = makeTooltip(`5-hour session window.\n${METER_HINT}`);
 			setupTooltip(
-				this.sessionGroup,
+				this.meters.five_hour.group,
 				this.sessionTooltip,
 				{ topOffset: 8 }
 			);
 
 			setupTooltip(
-				this.weeklyGroup,
-				makeTooltip("7-day usage window.\nThe bar shows your usage.\nThe line marks where you are in the window."),
+				this.meters.seven_day.group,
+				makeTooltip(`7-day usage window.\n${METER_HINT}`),
 				{ topOffset: 8 }
 			);
 		}
@@ -760,7 +702,6 @@
 		attach() {
 			this.attachHeader();
 			this.attachUsageLine();
-			this.refreshProgressChrome();
 		}
 
 		attachHeader() {
@@ -769,18 +710,16 @@
 				this.headerContainer.remove();
 				return;
 			}
-			// New header anchors on chat-title-split / chat-title-button / conversation-title; legacy on chat-menu-trigger
-			const testId = trigger.getAttribute('data-testid');
+			// Legacy chat-menu-trigger sits inside a wrapper; every other anchor is mounted after directly
 			const anchor =
-				testId === 'chat-title-split' || testId === 'chat-title-button' || testId === 'conversation-title'
-					? trigger
-					: trigger.closest(CC.DOM.CHAT_PROJECT_WRAPPER) || trigger.parentElement;
+				trigger.getAttribute('data-testid') === 'chat-menu-trigger'
+					? trigger.closest(CC.DOM.CHAT_PROJECT_WRAPPER) || trigger.parentElement
+					: trigger;
 			if (!anchor) return;
 			if (anchor.nextElementSibling !== this.headerContainer) {
 				anchor.after(this.headerContainer);
 			}
 			this._renderHeader();
-			this.refreshProgressChrome();
 		}
 
 		attachUsageLine() {
@@ -802,10 +741,6 @@
 				if (composerFlowChild.nextElementSibling !== this.usageLine) {
 					composerFlowChild.after(this.usageLine);
 				}
-				this.usageLine.style.paddingLeft = '12px';
-				this.usageLine.style.paddingRight = '12px';
-				this.usageLine.style.paddingBottom = '4px';
-				this.refreshProgressChrome();
 				return;
 			}
 
@@ -820,10 +755,6 @@
 				if (targetBox && targetBox.lastElementChild !== this.usageLine) {
 					targetBox.appendChild(this.usageLine);
 				}
-				this.usageLine.style.paddingLeft = '12px';
-				this.usageLine.style.paddingRight = '12px';
-				this.usageLine.style.paddingBottom = '4px';
-				this.refreshProgressChrome();
 				return;
 			}
 
@@ -838,10 +769,6 @@
 					if (box && box.lastElementChild !== this.usageLine) {
 						box.appendChild(this.usageLine);
 					}
-					this.usageLine.style.paddingLeft = '12px';
-					this.usageLine.style.paddingRight = '12px';
-					this.usageLine.style.paddingBottom = '4px';
-					this.refreshProgressChrome();
 					return;
 				}
 
@@ -869,7 +796,6 @@
 					modelSelector.parentElement?.parentElement?.parentElement;
 				if (toolbarRow && toolbarRow.nextElementSibling !== this.usageLine) {
 					toolbarRow.after(this.usageLine);
-					this.refreshProgressChrome();
 					return;
 				}
 			}
@@ -881,14 +807,7 @@
 
 		setPendingCache(pending) {
 			this.pendingCache = pending;
-			if (this.cacheTimeSpan) {
-				if (pending) {
-					this.cacheTimeSpan.style.color = '';
-				} else {
-					const { boldColor } = this.getProgressChrome();
-					this.cacheTimeSpan.style.color = boldColor;
-				}
-			}
+			this.cacheTimeSpan?.classList.toggle('cc-muted', pending);
 		}
 
 		setConversationMetrics({ totalTokens, cachedUntil } = {}) {
@@ -902,49 +821,23 @@
 				return;
 			}
 
-			const pct = Math.max(0, Math.min(100, (totalTokens / CC.CONST.CONTEXT_LIMIT_TOKENS) * 100));
+			const pct = clampPct((totalTokens / CC.CONST.CONTEXT_LIMIT_TOKENS) * 100);
 			this.lengthDisplay.textContent = `~${totalTokens.toLocaleString()} tokens`;
 
-			// Mini bar (hide when full - context is definitely compacted by then)
+			// Past ~100% the context has been compacted, so the count is stale
 			const isFull = pct >= 99.5;
-			if (isFull) {
-				this.lengthDisplay.style.opacity = '0.5';
-				this.lengthBar = null;
-				this.lengthGroup.replaceChildren(this.lengthDisplay);
-				if (this.lengthTooltip) {
-					this.lengthTooltip.textContent =
-						"Approximate tokens (excludes system prompt).\nUses a generic tokenizer, may differ from Claude's count.\nThis count is invalid after compaction.";
-				}
-			} else {
-				this.lengthDisplay.style.opacity = '';
-				const bar = document.createElement('div');
-				bar.className = 'cc-bar cc-bar--mini';
-				this.lengthBar = bar;
-				const fill = document.createElement('div');
-				fill.className = 'cc-bar__fill';
-				fill.style.width = `${pct}%`;
-				bar.appendChild(fill);
-				this.refreshProgressChrome();
-
-				const barContainer = document.createElement('span');
-				barContainer.className = 'inline-flex items-center';
-				barContainer.appendChild(bar);
-
-				this.lengthGroup.replaceChildren(this.lengthDisplay, document.createTextNode('\u00A0\u00A0'), barContainer);
-			}
+			this.lengthDisplay.style.opacity = isFull ? '0.5' : '';
+			this.lengthBar.classList.toggle('cc-hidden', isFull);
+			this.lengthFill.style.width = `${pct}%`;
+			this.lengthTooltip.textContent = isFull ? LENGTH_HINT_FULL : LENGTH_HINT;
 
 			// Cache timer
 			const now = Date.now();
 			if (typeof cachedUntil === 'number' && cachedUntil > now) {
 				this.lastCachedUntilMs = cachedUntil;
 				const secondsLeft = Math.max(0, Math.ceil((cachedUntil - now) / 1000));
-				const { boldColor } = this.getProgressChrome();
-				this.cacheTimeSpan = Object.assign(document.createElement('span'), {
-					className: 'cc-cacheTime',
-					textContent: formatSeconds(secondsLeft)
-				});
-				this.cacheTimeSpan.style.color = boldColor;
-				this.cachedDisplay.replaceChildren(document.createTextNode('cached for\u00A0'), this.cacheTimeSpan);
+				this.cacheTimeSpan = el('span', 'cc-cacheTime', formatSeconds(secondsLeft));
+				this.cachedDisplay.replaceChildren(el('span', 'cc-muted', 'cached for\u00A0'), this.cacheTimeSpan);
 			} else {
 				this.lastCachedUntilMs = null;
 				this.cacheTimeSpan = null;
@@ -955,30 +848,13 @@
 		}
 
 		_renderHeader() {
-			this.headerContainer.replaceChildren();
-
-			const hasTokens = !!this.lengthDisplay.textContent;
-			const hasCache = !!this.cachedDisplay.textContent;
-
-			if (!hasTokens) return;
-
-			if (hasCache) {
-				const gap = this.lengthBar ? '\u00A0\u00A0' : '\u00A0';
-				this.headerDisplay.replaceChildren(
-					this.lengthGroup,
-					document.createTextNode(gap),
-					this.cachedDisplay
-				);
-			} else {
-				this.headerDisplay.replaceChildren(this.lengthGroup);
-			}
-
-			this.headerContainer.appendChild(this.headerDisplay);
+			this.headerContainer.classList.toggle('cc-hidden', !this.lengthDisplay.textContent);
+			this.cachedDisplay.classList.toggle('cc-hidden', !this.cachedDisplay.textContent);
 		}
 
 		_updateSessionTooltip() {
 			if (!this.sessionTooltip) return;
-			const baseText = "5-hour session window.\nThe bar shows your usage.\nThe line marks where you are in the window.";
+			const baseText = `5-hour session window.\n${METER_HINT}`;
 			if (this.sessionHistory && this.sessionHistory.length > 0) {
 				const historyLine = this.sessionHistory
 					.map((v) => (v === 0 ? '0' : `${v}%`))
@@ -1030,91 +906,13 @@
 		}
 
 		setUsage(usage) {
-			this.refreshProgressChrome();
-			const session = usage?.five_hour || null;
-			const weekly = usage?.seven_day || null;
-			const weeklyOnly = !session && !!weekly;
-			this.sessionGroup?.classList.toggle('cc-hidden', weeklyOnly);
-			this.weeklyGroup?.classList.toggle('cc-usageGroup--single', weeklyOnly);
+			const { five_hour: session, seven_day: weekly } = this.meters;
+			const weeklyOnly = !usage?.five_hour && !!usage?.seven_day;
+			session.group.classList.toggle('cc-hidden', weeklyOnly);
+			weekly.group.classList.toggle('cc-usageGroup--single', weeklyOnly);
 
-			// Bars are permanent; unknown/expired usage renders as 0%
-			this.usageLine?.classList.remove('cc-hidden');
-
-			if (session && typeof session.utilization === 'number') {
-				const rawPct = session.utilization;
-				const pct = Math.round(rawPct * 10) / 10;
-				this.sessionResetMs = session.resets_at ? Date.parse(session.resets_at) : null;
-				this.sessionWindowStartMs = this.sessionResetMs ? this.sessionResetMs - 5 * 60 * 60 * 1000 : null;
-				const resetText = this.sessionResetMs ? ` · resets in ${formatResetCountdown(this.sessionResetMs)}` : '';
-				this.sessionUsageSpan.textContent = `Session: ${pct}%${resetText}`;
-
-				const width = Math.max(0, Math.min(100, rawPct));
-				this.sessionBarFill.style.width = `${width}%`;
-				this.sessionBarFill.classList.toggle('cc-warn', width >= 90);
-				this.sessionBarFill.classList.toggle('cc-full', width >= 99.5);
-
-				this._updateSessionHistory(session.resets_at, pct);
-			} else {
-				this.sessionUsageSpan.textContent = 'Session: 0%';
-				this.sessionBarFill.style.width = '0%';
-				this.sessionBarFill.classList.remove('cc-warn', 'cc-full');
-				this.sessionResetMs = null;
-				this.sessionWindowStartMs = null;
-				this._updateSessionHistory(null, 0);
-			}
-
-			const hasWeekly = weekly && typeof weekly.utilization === 'number';
-			this.weeklyGroup?.classList.remove('cc-hidden');
-			this.weeklyUsageSpan.classList.remove('cc-hidden');
-			this.weeklyBar.classList.remove('cc-hidden');
-
-			if (hasWeekly) {
-				const rawPct = weekly.utilization;
-				const pct = Math.round(rawPct * 10) / 10;
-				this.weeklyResetMs = weekly.resets_at ? Date.parse(weekly.resets_at) : null;
-				this.weeklyWindowStartMs = this.weeklyResetMs ? this.weeklyResetMs - 7 * 24 * 60 * 60 * 1000 : null;
-				const resetText = this.weeklyResetMs ? ` · resets in ${formatResetCountdown(this.weeklyResetMs)}` : '';
-				this.weeklyUsageSpan.textContent = `Weekly: ${pct}%${resetText}`;
-
-				const width = Math.max(0, Math.min(100, rawPct));
-				this.weeklyBarFill.style.width = `${width}%`;
-				this.weeklyBarFill.classList.toggle('cc-warn', width >= 90);
-				this.weeklyBarFill.classList.toggle('cc-full', width >= 99.5);
-			} else {
-				this.weeklyUsageSpan.textContent = 'Weekly: 0%';
-				this.weeklyBarFill.style.width = '0%';
-				this.weeklyBarFill.classList.remove('cc-warn', 'cc-full');
-				this.weeklyResetMs = null;
-				this.weeklyWindowStartMs = null;
-			}
-
-			this._updateMarkers();
-		}
-
-		_updateMarkers() {
-			const now = Date.now();
-
-			if (this.sessionMarker && this.sessionWindowStartMs && this.sessionResetMs) {
-				const total = this.sessionResetMs - this.sessionWindowStartMs;
-				const elapsed = Math.max(0, Math.min(total, now - this.sessionWindowStartMs));
-				const ratio = total > 0 ? elapsed / total : 0;
-				const pct = Math.max(0, Math.min(100, ratio * 100));
-				this.sessionMarker.classList.remove('cc-hidden');
-				this.sessionMarker.style.left = `${pct}%`;
-			} else if (this.sessionMarker) {
-				this.sessionMarker.classList.add('cc-hidden');
-			}
-
-			if (this.weeklyMarker && this.weeklyWindowStartMs && this.weeklyResetMs) {
-				const total = this.weeklyResetMs - this.weeklyWindowStartMs;
-				const elapsed = Math.max(0, Math.min(total, now - this.weeklyWindowStartMs));
-				const ratio = total > 0 ? elapsed / total : 0;
-				const pct = Math.max(0, Math.min(100, ratio * 100));
-				this.weeklyMarker.classList.remove('cc-hidden');
-				this.weeklyMarker.style.left = `${pct}%`;
-			} else if (this.weeklyMarker) {
-				this.weeklyMarker.classList.add('cc-hidden');
-			}
+			for (const [key, meter] of Object.entries(this.meters)) setMeter(meter, usage?.[key]);
+			this._updateSessionHistory(session.resetMs ? usage.five_hour.resets_at : null, session.pct);
 		}
 
 		tick() {
@@ -1133,24 +931,7 @@
 				this._renderHeader();
 			}
 
-			// Reset countdown text + time markers
-			if (this.sessionResetMs && this.sessionUsageSpan?.textContent) {
-				const idx = this.sessionUsageSpan.textContent.indexOf('· resets in');
-				if (idx !== -1) {
-					const prefix = this.sessionUsageSpan.textContent.slice(0, idx + '· resets in '.length);
-					this.sessionUsageSpan.textContent = `${prefix}${formatResetCountdown(this.sessionResetMs)}`;
-				}
-			}
-
-			if (this.weeklyResetMs && this.weeklyUsageSpan?.textContent) {
-				const idx = this.weeklyUsageSpan.textContent.indexOf('· resets in');
-				if (idx !== -1) {
-					const prefix = this.weeklyUsageSpan.textContent.slice(0, idx + '· resets in '.length);
-					this.weeklyUsageSpan.textContent = `${prefix}${formatResetCountdown(this.weeklyResetMs)}`;
-				}
-			}
-
-			this._updateMarkers();
+			for (const meter of Object.values(this.meters)) renderMeter(meter);
 		}
 	}
 
@@ -1168,7 +949,136 @@
 	CC.__ccUserscriptStarted = true;
 
 	const STYLE_ID = 'cc-userscript-styles';
-	const STYLES = '/* Header: tokens + cache timer */\n.cc-header {\n\tmargin-top: 2px;\n\tuser-select: none;\n}\n\n.cc-headerItem {\n\twhite-space: nowrap;\n}\n\n/* Usage row: session + weekly */\n.cc-usageRow {\n\tposition: relative;\n\tz-index: 50;\n\tcursor: pointer;\n\tuser-select: none;\n\ttransition: opacity 150ms ease;\n}\n\n.cc-usageRow--dim {\n\topacity: 0.6;\n}\n\n.cc-usageGroup {\n\tdisplay: flex;\n\talign-items: center;\n\tgap: 8px;\n\tflex: 1;\n\tmin-width: 0;\n}\n\n.cc-usageGroup--single {\n\twidth: 100%;\n}\n\n.cc-usageGroup--weekly {\n\tjustify-content: flex-end;\n}\n\n.cc-usageGroup--weekly.cc-usageGroup--single {\n\tflex-direction: row-reverse;\n}\n\n.cc-usageText {\n\twhite-space: nowrap;\n}\n\n/* Bars (mini + usage) */\n.cc-bar {\n\t--cc-radius: 3px;\n\t--cc-stroke: transparent;\n\t--cc-fill: transparent;\n\t--cc-fill-warn: var(--cc-fill);\n\t--cc-marker: transparent;\n\n\tposition: relative;\n\tbox-sizing: border-box;\n\twidth: 100%;\n\theight: 6px;\n\tborder-radius: var(--cc-radius);\n\tborder: 1px solid var(--cc-stroke);\n\toverflow: visible;\n\tuser-select: none;\n}\n\n.cc-bar__fill {\n\twidth: 0%;\n\theight: 100%;\n\tbackground: var(--cc-fill);\n\ttransition: width 300ms ease, background-color 300ms ease;\n\tborder-top-left-radius: max(0px, calc(var(--cc-radius) - 1px));\n\tborder-bottom-left-radius: max(0px, calc(var(--cc-radius) - 1px));\n\tborder-top-right-radius: 0;\n\tborder-bottom-right-radius: 0;\n}\n\n.cc-bar__fill.cc-full {\n\tborder-top-right-radius: max(0px, calc(var(--cc-radius) - 1px));\n\tborder-bottom-right-radius: max(0px, calc(var(--cc-radius) - 1px));\n}\n\n.cc-bar__fill.cc-warn {\n\tbackground: var(--cc-fill-warn);\n}\n\n.cc-bar__marker {\n\tposition: absolute;\n\ttop: 0;\n\tbottom: 0;\n\tleft: 0%;\n\twidth: 2px;\n\tbackground: var(--cc-marker);\n\tpointer-events: none;\n}\n\n.cc-bar--mini {\n\twidth: 60px;\n\theight: 7px;\n\t--cc-radius: 2px;\n}\n\n.cc-bar--usage {\n\theight: 10px;\n\tflex: 1;\n}\n\n/* Tooltips */\n.cc-tooltip {\n\tposition: fixed;\n\tz-index: 9999;\n\tpadding: 4px 8px;\n\tborder-radius: 4px;\n\tfont-size: 12px;\n\twhite-space: pre-line;\n\tuser-select: none;\n\tpointer-events: none;\n\topacity: 0;\n\ttransition: opacity 200ms ease;\n}\n\n.cc-tooltipTrigger {\n\t-webkit-touch-callout: none;\n\t-webkit-user-select: none;\n\tuser-select: none;\n\tcursor: help;\n}\n\n/* Hide optional elements completely (no layout space) */\n.cc-hidden {\n\tdisplay: none !important;\n}\n';
+	const STYLES = `
+.cc-header,
+.cc-usageRow {
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+	user-select: none;
+}
+
+.cc-muted {
+	color: color-mix(in srgb, currentColor 60%, transparent);
+}
+
+/* Header: tokens + cache timer, inline beside the chat title */
+.cc-header {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	margin-left: 6px;
+	white-space: nowrap;
+}
+
+.cc-headerItem {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+}
+
+/* Usage row: sits under the composer chin, aligned with its text */
+.cc-usageRow {
+	display: flex;
+	align-items: center;
+	gap: 16px;
+	width: 100%;
+	box-sizing: border-box;
+	padding: 0 16px 10px;
+	cursor: pointer;
+	transition: opacity 150ms ease;
+}
+
+.cc-usageRow--dim {
+	opacity: 0.6;
+}
+
+.cc-usageGroup {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex: 1;
+	min-width: 0;
+}
+
+.cc-usageGroup--weekly {
+	justify-content: flex-end;
+}
+
+.cc-usageGroup--weekly.cc-usageGroup--single {
+	flex-direction: row-reverse;
+}
+
+.cc-usageText {
+	white-space: nowrap;
+}
+
+/* Bars derive every color from the surrounding text, so they follow the theme */
+.cc-bar {
+	position: relative;
+	overflow: hidden;
+	height: 4px;
+	border-radius: 2px;
+	background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.cc-bar__fill {
+	width: 0%;
+	height: 100%;
+	border-radius: inherit;
+	background: color-mix(in srgb, currentColor 50%, transparent);
+	transition: width 300ms ease, background-color 300ms ease;
+}
+
+.cc-bar__fill.cc-warn {
+	background: #e5484d;
+}
+
+.cc-bar__marker {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 2px;
+	margin-left: -1px;
+	background: currentColor;
+	pointer-events: none;
+}
+
+.cc-bar--mini {
+	width: 48px;
+	flex: none;
+}
+
+.cc-bar--usage {
+	flex: 1;
+}
+
+.cc-tooltip {
+	position: fixed;
+	z-index: 9999;
+	padding: 4px 8px;
+	border-radius: 6px;
+	font-size: 12px;
+	white-space: pre-line;
+	background: light-dark(#ffffff, #30302e);
+	color: light-dark(#141413, #faf9f5);
+	box-shadow: 0 2px 8px rgb(0 0 0 / 0.2);
+	user-select: none;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 200ms ease;
+}
+
+.cc-tooltipTrigger {
+	-webkit-touch-callout: none;
+	-webkit-user-select: none;
+	user-select: none;
+	cursor: help;
+}
+
+.cc-hidden {
+	display: none !important;
+}
+`;
 
 	function injectStyles() {
 		if (document.getElementById(STYLE_ID)) return;
