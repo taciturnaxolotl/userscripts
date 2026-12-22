@@ -16,6 +16,7 @@ Install a userscript manager like [Tampermonkey](https://www.tampermonkey.net/) 
 - [reMarkable Download & Print](https://tangled.org/dunkirk.sh/userscripts/raw/main/remarkable-download.user.js)
 - [Slack Allow HTTP OAuth URLs](https://tangled.org/dunkirk.sh/userscripts/raw/main/slack-http-oauth.user.js)
 - [YouTube Auto Resolution](https://tangled.org/dunkirk.sh/userscripts/raw/main/youtube-auto-resolution.user.js)
+- [YouTube No Restart](https://tangled.org/dunkirk.sh/userscripts/raw/main/youtube-no-restart.user.js)
 - [zyBooks auto play animations](https://tangled.org/dunkirk.sh/userscripts/raw/main/zybooks-autoplay.user.js)
 
 <p align="center">
