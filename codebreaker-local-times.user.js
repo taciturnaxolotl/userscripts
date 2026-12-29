@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codebreaker Local Times
 // @namespace    dunkirk.sh
-// @version      1.0
+// @version      1.1
 // @description  Shows NSA Codebreaker Challenge timestamps in your timezone, with a live countdown to your next allowed submission
 // @icon         https://nsa-codebreaker.org/favicon.ico
 // @author       Kieran Klukas
@@ -27,8 +27,10 @@
 
 	const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "always" });
 
+	const secondsUntil = (date) => Math.round((date - Date.now()) / 1000);
+
 	function relative(date) {
-		const secs = Math.round((date - Date.now()) / 1000);
+		const secs = secondsUntil(date);
 		if (secs === 0) return "now";
 		// Rate limits are a few minutes long, so count those down to the second.
 		if (secs >= 60 && secs < 3600) return `in ${Math.floor(secs / 60)}m ${secs % 60}s`;
@@ -50,12 +52,21 @@
 		el.firstChild.data = `${absolute(date)} (${relative(date)})`;
 	}
 
+	// The site counts timer ticks instead of checking the clock, so its button falls behind.
+	function syncButton(button) {
+		const box = button.closest("[id^='status-task']");
+		const deadline = [...box.querySelectorAll(".cb-local-time")].at(-1);
+		const secs = Math.max(0, secondsUntil(new Date(deadline.dateTime)));
+
+		clearInterval(window[`update_${box.id.replace("-", "_")}_interval`]);
+		button.value = button.value.replace(/\d+/, secs);
+	}
+
 	function localTime(gmt) {
 		const el = document.createElement("time");
 		el.className = "cb-local-time";
 		el.dateTime = new Date(gmt).toISOString();
 		el.title = el.textContent = gmt;
-		render(el);
 		return el;
 	}
 
@@ -72,13 +83,18 @@
 		}
 	}
 
-	convert();
+	function refresh() {
+		convert();
+		document.querySelectorAll(".cb-local-time").forEach(render);
+		document.querySelectorAll('#submit[value*="allowed in"]').forEach(syncButton);
+	}
+
+	refresh();
+	setInterval(refresh, 1000);
 
 	// The page polls for submission status and swaps the whole box out each time.
-	new MutationObserver(convert).observe(document.body, {
+	new MutationObserver(refresh).observe(document.body, {
 		childList: true,
 		subtree: true,
 	});
-
-	setInterval(() => document.querySelectorAll(".cb-local-time").forEach(render), 1000);
 })();
